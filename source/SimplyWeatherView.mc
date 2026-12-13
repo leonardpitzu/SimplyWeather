@@ -18,15 +18,24 @@ const cSteady = 17.0; // Pa/h dead-zone (0.17 hPa/h = 1.0 hPa/6h, Sager/WMO "slo
 const cShowDetails = true;
 const MINS_5 = (Gregorian.SECONDS_PER_MINUTE * 5);
 const DIR_CONFIRM_SAMPLES = 4;
-// Compass heading playback: Sensor.getInfo().heading only refreshes at ~1 Hz, so
+// Compass heading playback: the heading arrives with the 1 Hz sensor events, so
 // the needle is animated by linearly interpolating between the last two samples on
 // a clock delayed by HEADING_LAG_MS. This reproduces the native "smooth but follows
-// a bit later" feel — constant-velocity glide (no stutter), tracks true wrist speed
+// a bit later" feel - constant-velocity glide (no stutter), tracks true wrist speed
 // (no molasses). LAG must be >= the sensor sample interval so the playhead stays
 // within the [prev, curr] segment during continuous motion.
-const HEADING_LAG_MS = 700.0;
+const HEADING_LAG_MS = 1100.0;
+// The sensor event interval; a sample after a rest glides in over this long
+// instead of snapping.
+const HEADING_SAMPLE_MS = 1000;
+// Sensor.getInfo() blocks the UI thread ~90-125 ms on a fenix 8, so it is only a
+// fallback, at most once a second, when the events stop carrying a heading.
+const HEADING_POLL_AFTER_MS = 2000;
+const HEADING_POLL_INTERVAL_MS = 1000;
+// A requested frame that never arrived is forgotten after this long.
+const FRAME_PENDING_STALE_MS = 1000;
 const HEADING_NEW_SAMPLE_EPS = 0.5; // deg; rejects rest jitter and ignores no-op reads
-const HEADING_MAX_GAP_MS = 4000.0;  // deg; stale/huge gap -> snap instead of interpolate
+const HEADING_MAX_GAP_MS = 4000.0;  // ms; stale/huge gap -> snap instead of interpolate
 // Output low-pass applied to the interpolated value. The delay line already emits a
 // continuously-moving 30 Hz signal, so this rounds the per-sample velocity kinks and
 // damps sensor jitter WITHOUT freezing (input moves every frame). alpha per 33 ms
@@ -110,6 +119,10 @@ class SimplyWeatherView extends WatchUi.View {
     hidden var mCycleBins as Array<Float> or Null = null;
     hidden var mCycleMask as Number = 0;
     hidden var mScanAt as Number = 0;
+    // The thinned record kept between passes, oldest first: a watch keeps hours of
+    // pressure record, a window needs a day.
+    hidden var mRingWhen as Array<Number> = new Array<Number>[0];
+    hidden var mRingMsl as Array<Float> = new Array<Float>[0];
     // Closed-day tide-free sea-level means and their local day numbers, oldest
     // first, and the tide-free reading they are compared against. All three feed
     // the calibrated forecast.
@@ -135,6 +148,16 @@ class SimplyWeatherView extends WatchUi.View {
     var mLastDrawnHeading as Float = 0.0;
     var mHasDrawnHeading as Boolean = false;
     var mLastIdleRedrawMs as Number = 0;
+    // Latest info from the 1 Hz sensor events, so no frame has to call getInfo().
+    var mSensorInfo as Sensor.Info or Null = null;
+    var mLastEventHeadingMs as Number = -1;
+    var mLastHeadingPollMs as Number = -1;
+    // Frame pacing: one requested frame at a time, and at least as much idle time
+    // after a frame as it took to draw, so buttons and the system always get a turn.
+    var mFramePendingSinceMs as Number = -1;
+    var mFrameEndMs as Number = 0;
+    var mFrameCostMs as Number = 0;
+    var mNewestPressureSec as Number = -1;
 
     var mCompassTextHeight as Number = -1;
 
@@ -384,7 +407,7 @@ class SimplyWeatherView extends WatchUi.View {
         }
 
         mPrevHeading = mCurrHeading;
-        mPrevKeyMs = mCurrKeyMs;
+        mPrevKeyMs = ((nowMs - mCurrKeyMs) > HEADING_MAX_GAP_MS) ? nowMs - HEADING_SAMPLE_MS : mCurrKeyMs;
         mCurrHeading = raw;
         mCurrKeyMs = nowMs;
     }
@@ -816,6 +839,13 @@ class SimplyWeatherView extends WatchUi.View {
     }
     
     function onSensor(sensorInfo as Sensor.Info) as Void {
+        mSensorInfo = sensorInfo;
+        if (sensorInfo has :heading && sensorInfo.heading != null) {
+            var nowMs = System.getTimer();
+            pushRawHeading(Math.toDegrees(sensorInfo.heading).toFloat(), nowMs);
+            mLastEventHeadingMs = nowMs;
+        }
+
         // Shake detection from processed accelerometer data
         if (sensorInfo has :accel && sensorInfo.accel != null) {
             var accelData = sensorInfo.accel as Array<Numeric>;
@@ -894,6 +924,7 @@ class SimplyWeatherView extends WatchUi.View {
     }
 
     function onUpdate(dc as Dc) as Void {
+        var frameStartMs = System.getTimer();
         // Clear screen and prepare drawing
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_BLACK);
         dc.clear();
@@ -911,16 +942,8 @@ class SimplyWeatherView extends WatchUi.View {
         // --- Compass + Heading ---
         // The interpolating delay line is advanced in onTimer; render its current
         // output here so the needle keeps gliding between 1 Hz sensor samples.
-        var sensorInfo = Sensor.getInfo();
-        var smoothedHeading;
-        if (mHasHeading) {
-            smoothedHeading = advanceHeading(System.getTimer());
-        } else if (sensorInfo != null && sensorInfo has :heading && sensorInfo.heading != null) {
-            pushRawHeading(Math.toDegrees(sensorInfo.heading).toFloat(), System.getTimer());
-            smoothedHeading = mLastHeading;
-        } else {
-            smoothedHeading = mLastHeading;
-        }
+        var sensorInfo = mSensorInfo;
+        var smoothedHeading = mLastHeading;
 
         if (!mWindCalm) {
             updateDirectionWithHysteresis(smoothedHeading);
@@ -935,12 +958,18 @@ class SimplyWeatherView extends WatchUi.View {
         // --- Pressure/trend refresh, on its own cadence ---
         // Must not hang off wind direction: in calm mode mDir never changes, which
         // otherwise froze pressure, trend and forecast for the whole session.
+        // The full walk stalls the needle for a few hundred ms, so it runs only
+        // when the barometer has logged a new sample (every few minutes).
         var nowMs = System.getTimer();
         var pressureRefreshed = false;
         if (mLastPressureRefreshMs < 0 || (nowMs - mLastPressureRefreshMs) >= PRESSURE_REFRESH_INTERVAL_MS) {
-            refreshPressureTrendAndCurrent();
             mLastPressureRefreshMs = nowMs;
-            pressureRefreshed = true;
+            var newestSec = newestPressureSec();
+            if (mNewestPressureSec < 0 || newestSec != mNewestPressureSec) {
+                refreshPressureTrendAndCurrent();
+                mNewestPressureSec = newestSec;
+                pressureRefreshed = true;
+            }
         }
 
         // --- Forecast Update ---
@@ -971,8 +1000,8 @@ class SimplyWeatherView extends WatchUi.View {
         dc.drawText(mCentre - 15, layouts[4], mForecastFont, precipChance + "%", Graphics.TEXT_JUSTIFY_CENTER);
         
         var winter = (mNorthSouth == 1)
-                                        ? (month == 12 || month <= 2)   // Northern hemisphere: Dec–Feb
-                                        : (month >= 6 && month <= 8);   // Southern hemisphere: Jun–Aug
+                                        ? (month == 12 || month <= 2)   // Northern hemisphere: Dec-Feb
+                                        : (month >= 6 && month <= 8);   // Southern hemisphere: Jun-Aug
 
         var precipitationBitmap = winter ? PrecipitationSnow : PrecipitationRain;
         dc.drawBitmap(xPrecipitationBitmap, yPrecipitationBitmap, precipitationBitmap);
@@ -981,6 +1010,19 @@ class SimplyWeatherView extends WatchUi.View {
         if (mAcquiringGPS && showImage) {
             dc.drawBitmap(xSatelliteBitmap, ySatelliteBitmap, satelliteBitmap);
         }
+
+        mFrameEndMs = System.getTimer();
+        mFrameCostMs = mFrameEndMs - frameStartMs;
+        mFramePendingSinceMs = -1;
+    }
+
+    // When the barometer logged its newest sample, 0 with no record: a cheap way
+    // to tell whether the full pressure walk has anything new to say.
+    hidden function newestPressureSec() as Number {
+        var it = getPressureIterator();
+        if (it == null) { return 0; }
+        var newest = it.getNewestSampleTime();
+        return (newest != null) ? (newest as Time.Moment).value() : 0;
     }
 
     function onHide() as Void {
@@ -1036,6 +1078,12 @@ class SimplyWeatherView extends WatchUi.View {
         mHasDrawnHeading = false;
         mForceNextUpdate = true;
         mLastIdleRedrawMs = 0;
+        mSensorInfo = null;
+        mLastEventHeadingMs = -1;
+        mLastHeadingPollMs = -1;
+        mFramePendingSinceMs = -1;
+        mFrameCostMs = 0;
+        mNewestPressureSec = -1;
 
         Sensor.enableSensorEvents(method(:onSensor));
 
@@ -1086,9 +1134,14 @@ class SimplyWeatherView extends WatchUi.View {
         var nowMs = System.getTimer();
         var shouldUpdate = mForceNextUpdate;
 
-        var sensorInfo = Sensor.getInfo();
-        if (sensorInfo != null && sensorInfo has :heading && sensorInfo.heading != null) {
-            pushRawHeading(Math.toDegrees(sensorInfo.heading).toFloat(), nowMs);
+        if ((mLastEventHeadingMs < 0 || (nowMs - mLastEventHeadingMs) > HEADING_POLL_AFTER_MS)
+            && (mLastHeadingPollMs < 0 || (nowMs - mLastHeadingPollMs) >= HEADING_POLL_INTERVAL_MS)) {
+            mLastHeadingPollMs = nowMs;
+            var sensorInfo = Sensor.getInfo();
+            mSensorInfo = sensorInfo;
+            if (sensorInfo has :heading && sensorInfo.heading != null) {
+                pushRawHeading(Math.toDegrees(sensorInfo.heading).toFloat(), nowMs);
+            }
         }
         if (mHasHeading) {
             var smoothed = advanceHeading(nowMs);
@@ -1105,11 +1158,22 @@ class SimplyWeatherView extends WatchUi.View {
             shouldUpdate = true;
         }
 
-        if (shouldUpdate) {
+        if (shouldUpdate && frameDue(nowMs)) {
             mForceNextUpdate = false;
             mLastIdleRedrawMs = nowMs;
+            mFramePendingSinceMs = nowMs;
             WatchUi.requestUpdate();
         }
+    }
+
+    // A new frame only once the last one is drawn and the watch has had as long
+    // again for itself: a frame queued behind a slow one is what starved the
+    // buttons, and drawing slower than 30 Hz looks the same.
+    hidden function frameDue(nowMs as Number) as Boolean {
+        if (mFramePendingSinceMs >= 0 && (nowMs - mFramePendingSinceMs) < FRAME_PENDING_STALE_MS) {
+            return false;
+        }
+        return (nowMs - mFrameEndMs) >= mFrameCostMs;
     }
 
 // 42mm
@@ -1154,10 +1218,12 @@ class SimplyWeatherView extends WatchUi.View {
     // ── Learned daily cycle and daily means ────────────────────────────────
     // Both come out of the watch's own pressure record, never out of the moments
     // this app happened to run, so they keep learning through an activity, a night
-    // with the screen off, or a week of nobody looking. Each pass reads back only
-    // as far as what is new: the hours whose ±12 h window has closed since the
-    // last pass, and the samples not yet added to their day. Returns the daily
-    // cycle as a sinusoid, the learned one or the latitude table's.
+    // with the screen off, or a week of nobody looking. Each pass reads only the
+    // record newer than what it kept, folds the hours whose ±12 h window has closed
+    // since the last pass over kept + new, adds the new samples to their day, and
+    // keeps the last LEARN_RING_SEC: a watch's record can be shorter than one
+    // window. Returns the daily cycle as a sinusoid, the learned one or the
+    // latitude table's.
     hidden function updateDailyProfile(nowSec as Number, solarHourNow as Float, s2Amp as Float,
                                        elevWhen as Array<Number> or Null,
                                        elevAlt as Array<Float> or Null) as Array<Float> {
@@ -1181,27 +1247,39 @@ class SimplyWeatherView extends WatchUi.View {
             }
         }
 
-        // Back to the oldest thing still to learn: the first window not yet taken,
-        // or the first sample not yet in its day.
-        var fromSec = (lastCentre as Number) + 3600 - Sager.LEARN_LAG_SEC;
-        var dayLast = Storage.getValue("dmL");
-        if (!(dayLast instanceof Number)) {
-            fromSec = 0;
-        } else if ((dayLast as Number) < fromSec) {
-            fromSec = dayLast as Number;
-        }
+        var kept = mRingWhen.size();
+        var fromSec = (kept > 0) ? mRingWhen[kept - 1] + Sager.LEARN_DECIMATE_SEC : 0;
         var record = readRecord(fromSec, nowSec, elevWhen, elevAlt);
+        var when = null;
+        var msl = null;
         if (record != null) {
-            var when = (record as Array)[0] as Array<Number>;
-            var msl = (record as Array)[1] as Array<Float>;
-            lastCentre = foldCycle(when, msl, lastCentre as Number, nowSec, solarHourNow, s2Amp);
-            foldDailyMeans(when, msl, nowSec, solarHourNow, s2Amp, cycleS1(lat));
+            when = (record as Array)[0] as Array<Number>;
+            msl = (record as Array)[1] as Array<Float>;
+            mRingWhen.addAll(when);
+            mRingMsl.addAll(msl);
+        }
+        // Folded before the prune, so a cold start on a device that keeps days of
+        // record still fills the profile in one pass.
+        if (mRingWhen.size() > 0) {
+            lastCentre = foldCycle(mRingWhen, mRingMsl, lastCentre as Number, nowSec, solarHourNow, s2Amp);
+        }
+        if (when != null) {
+            foldDailyMeans(when as Array<Number>, msl as Array<Float>, nowSec, solarHourNow, s2Amp, cycleS1(lat));
+        }
+        var first = 0;
+        var n = mRingWhen.size();
+        while (first < n && mRingWhen[first] < nowSec - Sager.LEARN_RING_SEC) { first += 1; }
+        if (first > 0) {
+            mRingWhen = mRingWhen.slice(first, n) as Array<Number>;
+            mRingMsl = mRingMsl.slice(first, n) as Array<Float>;
         }
         mScanAt = nowSec;
         Storage.setValue("dpB", mCycleBins);
         Storage.setValue("dpM", mCycleMask);
         Storage.setValue("dpC", lastCentre);
         Storage.setValue("dpScan", nowSec);
+        Storage.setValue("rgW", mRingWhen);
+        Storage.setValue("rgV", mRingMsl);
         return cycleS1(lat);
     }
 
@@ -1232,6 +1310,12 @@ class SimplyWeatherView extends WatchUi.View {
         }
         var scanAt = Storage.getValue("dpScan");
         mScanAt = (scanAt instanceof Number) ? scanAt as Number : 0;
+        var ringWhen = Storage.getValue("rgW");
+        var ringMsl = Storage.getValue("rgV");
+        if (ringWhen instanceof Array && ringMsl instanceof Array && (ringWhen as Array).size() == (ringMsl as Array).size()) {
+            mRingWhen = ringWhen as Array<Number>;
+            mRingMsl = ringMsl as Array<Float>;
+        }
     }
 
     hidden function cycleS1(lat as Float or Null) as Array<Float> {
@@ -1486,7 +1570,7 @@ class SimplyWeatherView extends WatchUi.View {
     // decimated to ALT_ANCHOR_SEC and rebuilt from the present backwards through a
     // slew-rate gate, so only movement too fast to be weather counts as real altitude.
     // Returns null when no elevation history is available (callers then use raw
-    // station pressure, i.e. behave exactly as before — safe at constant altitude).
+    // station pressure, i.e. behave exactly as before - safe at constant altitude).
     hidden function loadElevationSeries() as Array or Null {
         if (!((Toybox has :SensorHistory) && (Toybox.SensorHistory has :getElevationHistory))) {
             return null;
@@ -1678,7 +1762,7 @@ class SimplyWeatherView extends WatchUi.View {
         var labelSin = mLabelSin as Array<Float>;
         var labelCos = mLabelCos as Array<Float>;
 
-        // Minor ticks — single state setup, then batch all 12
+        // Minor ticks - single state setup, then batch all 12
         dc.setPenWidth(1);
         dc.setColor(0x888888, Graphics.COLOR_TRANSPARENT);
         for (var i = 0; i < 16; i++) {
@@ -1690,7 +1774,7 @@ class SimplyWeatherView extends WatchUi.View {
                 centerX + tickOuter * sinA, centerY - tickOuter * cosA
             );
         }
-        // Major ticks — single state setup, then batch all 4
+        // Major ticks - single state setup, then batch all 4
         dc.setPenWidth(2);
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
         for (var i = 0; i < 16; i += 4) {
@@ -1845,8 +1929,8 @@ class SimplyWeatherGlanceView extends WatchUi.GlanceView {
         if (!(hemisphere instanceof Number)) { hemisphere = 1; } // fallback to northern
 
         var winter = (hemisphere == 1)
-                                        ? (mCachedMonth == 12 || mCachedMonth <= 2)   // Northern hemisphere: Dec–Feb
-                                        : (mCachedMonth >= 6 && mCachedMonth <= 8);   // Southern hemisphere: Jun–Aug
+                                        ? (mCachedMonth == 12 || mCachedMonth <= 2)   // Northern hemisphere: Dec-Feb
+                                        : (mCachedMonth >= 6 && mCachedMonth <= 8);   // Southern hemisphere: Jun-Aug
 
         var weatherIcon = getWeatherIcon(forecastNumber, isDaytime, winter);
 

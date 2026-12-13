@@ -1,4 +1,4 @@
-// Sager Weathercaster — Wind-direction-aware barometric forecast
+// Sager Weathercaster - Wind-direction-aware barometric forecast
 // Based on Raymond Sager's meteorological forecasting method (1960s, US Navy)
 // Adapted for Garmin Connect IQ: altitude-safe, power-efficient, glance-ready
 //
@@ -219,6 +219,10 @@ module Sager {
     const LEARN_MAX_GAP_SEC = 5400;
     // One new centre an hour is all the record can offer, so no pass sooner.
     const LEARN_SCAN_SEC = 3000;
+    // The thinned samples kept between passes: the newest window that can close
+    // needs a whole window of record, plus an hour for a pass that comes late.
+    // A fenix 8 keeps about six hours of record, so windows are assembled here.
+    const LEARN_RING_SEC = 90000;
     // This far from the daily mean is synoptic weather, not a daily cycle.
     const LEARN_MAX_RESIDUAL_PA = 400.0;
     const LEARN_MAX_AMP_PA = 300.0;
